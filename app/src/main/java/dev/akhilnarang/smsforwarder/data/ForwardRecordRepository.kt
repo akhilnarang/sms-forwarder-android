@@ -197,9 +197,21 @@ class ForwardRecordRepository(
             ),
         )
 
-    suspend fun markPending(id: Long) {
-        dao.updateStatus(id, DeliveryStatus.PENDING)
-    }
+    /**
+     * Resets an eligible record back to PENDING.
+     *
+     * A record is eligible when its status is PENDING, RETRYING, or FAILED.
+     * A SENDING record is eligible only when its last attempt is stale.
+     *
+     * Args:
+     *   id: The record ID to reset.
+     *   staleSendingBeforeEpochMs: The cutoff for a stale SENDING record.
+     *
+     * Returns:
+     *   True when the record was reset, or false when the record is not eligible.
+     */
+    suspend fun markPendingIfEligible(id: Long, staleSendingBeforeEpochMs: Long): Boolean =
+        dao.markPendingIfEligible(id, staleSendingBeforeEpochMs) > 0
 
     override suspend fun markSendingIfEligible(
         id: Long,
@@ -212,17 +224,19 @@ class ForwardRecordRepository(
             staleSendingBeforeEpochMs = staleSendingBeforeEpochMs,
         ) > 0
 
-    override suspend fun markFailed(id: Long, error: String) {
+    override suspend fun markFailed(id: Long, attemptedAtEpochMs: Long, error: String) {
         dao.updateStatusWithError(
             id = id,
+            attemptedAtEpochMs = attemptedAtEpochMs,
             error = error,
             status = DeliveryStatus.FAILED,
         )
     }
 
-    override suspend fun markRetrying(id: Long, error: String) {
+    override suspend fun markRetrying(id: Long, attemptedAtEpochMs: Long, error: String) {
         dao.updateStatusWithError(
             id = id,
+            attemptedAtEpochMs = attemptedAtEpochMs,
             error = error,
             status = DeliveryStatus.RETRYING,
         )

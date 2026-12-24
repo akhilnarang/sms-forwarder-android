@@ -8,9 +8,12 @@ import dev.akhilnarang.smsforwarder.data.ForwardRecordEntity
 import dev.akhilnarang.smsforwarder.data.ForwardRecordGateway
 import dev.akhilnarang.smsforwarder.network.ForwardClientInterface
 import dev.akhilnarang.smsforwarder.network.ForwardResult
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -48,7 +51,8 @@ class ForwardWorkExecutorTest {
         claimResult: Boolean = true,
         statusAfterRejectedClaim: DeliveryStatus? = null,
         forwardResult: ForwardResult = ForwardResult.Success("OK"),
-        onForwardCalled: () -> Unit = {},
+        onDestinationLookup: suspend () -> Unit = {},
+        onForwardCalled: suspend () -> Unit = {},
         onForwardConfig: (String, String, String) -> Unit = { _, _, _ -> },
     ): Pair<ForwardWorkExecutor, RecordingGateway> {
         val gateway = RecordingGateway(record, claimResult, statusAfterRejectedClaim)
@@ -69,8 +73,10 @@ class ForwardWorkExecutorTest {
             override suspend fun getById(id: Long): DestinationEntity? = destination
             override fun getEnabled(): Flow<List<DestinationEntity>> =
                 flowOf(listOfNotNull(destination).filter { it.enabled })
-            override suspend fun getByIdIfEnabled(id: Long): DestinationEntity? =
-                destination?.takeIf { it.id == id && it.enabled }
+            override suspend fun getByIdIfEnabled(id: Long): DestinationEntity? {
+                onDestinationLookup()
+                return destination?.takeIf { it.id == id && it.enabled }
+            }
             override suspend fun insert(destination: DestinationEntity): Long = 1L
             override suspend fun update(destination: DestinationEntity) {}
             override suspend fun delete(destination: DestinationEntity) {}
@@ -225,21 +231,44 @@ class ForwardWorkExecutorTest {
     }
 
     @Test
-    fun `cancellation during forward marks RETRYING and rethrows`() = runTest {
+    fun `a run stopped during the call still records the result`() = runTest {
+        val inCall = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
         val (executor, gateway) = makeExecutor(
-            onForwardCalled = { throw CancellationException("cancelled") },
+            onForwardCalled = {
+                inCall.complete(Unit)
+                answer.await()
+            },
         )
 
-        var caught: CancellationException? = null
-        try {
-            executor.execute(1L, 0)
-        } catch (e: CancellationException) {
-            caught = e
-        }
+        val run = launch { executor.execute(1L, 0) }
+        inCall.await()
+        run.cancel()
+        answer.complete(Unit)
+        run.join()
 
-        assertTrue(caught != null)
+        assertEquals(DeliveryStatus.SENT, gateway.lastStatusSet)
+    }
+
+    @Test
+    fun `a run stopped before the call marks RETRYING`() = runTest {
+        var forwardCalls = 0
+        val inLookup = CompletableDeferred<Unit>()
+        val (executor, gateway) = makeExecutor(
+            onDestinationLookup = {
+                inLookup.complete(Unit)
+                awaitCancellation()
+            },
+            onForwardCalled = { forwardCalls++ },
+        )
+
+        val run = launch { executor.execute(1L, 0) }
+        inLookup.await()
+        run.cancelAndJoin()
+
         assertEquals(DeliveryStatus.RETRYING, gateway.lastStatusSet)
         assertEquals("Work cancelled; retrying", gateway.lastError)
+        assertEquals(0, forwardCalls)
     }
 
     @Test
@@ -296,12 +325,12 @@ private class RecordingGateway(
         lastStatusSet = DeliveryStatus.SENT
     }
 
-    override suspend fun markFailed(id: Long, error: String) {
+    override suspend fun markFailed(id: Long, attemptedAtEpochMs: Long, error: String) {
         lastStatusSet = DeliveryStatus.FAILED
         lastError = error
     }
 
-    override suspend fun markRetrying(id: Long, error: String) {
+    override suspend fun markRetrying(id: Long, attemptedAtEpochMs: Long, error: String) {
         lastStatusSet = DeliveryStatus.RETRYING
         lastError = error
     }

@@ -102,7 +102,7 @@ class ForwardRecordRepositoryTest {
     fun `markFailed transitions record to FAILED with error`() = runTest {
         val id = insertPending()
         claim(id, 1000L)
-        repo.markFailed(id, "connection refused")
+        repo.markFailed(id, 1000L, "connection refused")
         val record = repo.getById(id)!!
         assertEquals(DeliveryStatus.FAILED, record.status)
         assertEquals("connection refused", record.responseDetails)
@@ -112,28 +112,69 @@ class ForwardRecordRepositoryTest {
     fun `markRetrying transitions record to RETRYING with error`() = runTest {
         val id = insertPending()
         claim(id, 1000L)
-        repo.markRetrying(id, "timeout")
+        repo.markRetrying(id, 1000L, "timeout")
         val record = repo.getById(id)!!
         assertEquals(DeliveryStatus.RETRYING, record.status)
         assertEquals("timeout", record.responseDetails)
     }
 
     @Test
-    fun `markPending resets a FAILED record back to PENDING`() = runTest {
+    fun `markPendingIfEligible resets an eligible record back to PENDING`() = runTest {
         val id = insertPending()
         claim(id, 1000L)
-        repo.markFailed(id, "network error")
-        repo.markPending(id)
+        repo.markFailed(id, 1000L, "network error")
+        assertTrue(repo.markPendingIfEligible(id, staleSendingBeforeEpochMs = 0L))
         val record = repo.getById(id)!!
         assertEquals(DeliveryStatus.PENDING, record.status)
         assertNull(record.responseDetails)
     }
 
     @Test
+    fun `markPendingIfEligible returns false for fresh SENDING record`() = runTest {
+        val id = insertPending()
+        val now = System.currentTimeMillis()
+        claim(id, now)
+        assertFalse(repo.markPendingIfEligible(id, staleSendingBeforeEpochMs = now - STALE_CUTOFF_SLACK_MS))
+        assertEquals(DeliveryStatus.SENDING, repo.getById(id)!!.status)
+    }
+
+    @Test
+    fun `markPendingIfEligible reclaims a stale SENDING record`() = runTest {
+        val id = insertPending()
+        claim(id, 1_000L)
+        assertTrue(repo.markPendingIfEligible(id, staleSendingBeforeEpochMs = 500_000L))
+        assertEquals(DeliveryStatus.PENDING, repo.getById(id)!!.status)
+    }
+
+    @Test
+    fun `markPendingIfEligible returns false for a SENT record and keeps its status`() = runTest {
+        val id = insertPending()
+        claim(id, 1000L)
+        repo.markSent(id, 2000L, "OK")
+        assertFalse(repo.markPendingIfEligible(id, staleSendingBeforeEpochMs = 500_000L))
+        assertEquals(DeliveryStatus.SENT, repo.getById(id)!!.status)
+    }
+
+    @Test
+    fun `a late run does not change the result of the run that took over`() = runTest {
+        val id = insertPending()
+        claim(id, 1000L)
+        assertTrue(claim(id, 1_000_000L))
+
+        repo.markRetrying(id, 1000L, "late error")
+        assertEquals(DeliveryStatus.SENDING, repo.getById(id)!!.status)
+
+        repo.markFailed(id, 1_000_000L, "timeout")
+        repo.markRetrying(id, 1000L, "late error")
+        assertEquals(DeliveryStatus.FAILED, repo.getById(id)!!.status)
+        assertEquals("timeout", repo.getById(id)!!.responseDetails)
+    }
+
+    @Test
     fun `markSendingIfEligible returns true for FAILED record`() = runTest {
         val id = insertPending()
         claim(id, 1000L)
-        repo.markFailed(id, "error")
+        repo.markFailed(id, 1000L, "error")
         assertTrue(claim(id, 2000L))
     }
 
@@ -164,7 +205,7 @@ class ForwardRecordRepositoryTest {
         val pendingId = insertPending()
         val retryingId = insertPending()
         claim(retryingId, 1_000L)
-        repo.markRetrying(retryingId, "timeout")
+        repo.markRetrying(retryingId, 1_000L, "timeout")
         val staleId = insertPending()
         claim(staleId, 1_000L)
         val freshId = insertPending()

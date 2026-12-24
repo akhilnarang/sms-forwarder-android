@@ -17,6 +17,7 @@ import dev.akhilnarang.smsforwarder.data.ImportMode
 import dev.akhilnarang.smsforwarder.network.ForwardPayloadFactory
 import dev.akhilnarang.smsforwarder.sms.DeviceSmsScanner
 import dev.akhilnarang.smsforwarder.sms.IncomingSms
+import dev.akhilnarang.smsforwarder.work.ForwardWorkExecutor
 import dev.akhilnarang.smsforwarder.work.ForwardWorkScheduler
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -169,8 +170,13 @@ class SmsForwarderViewModel(
 
     fun resendRecord(record: ForwardRecordEntity) {
         viewModelScope.launch {
-            recordRepository.markPending(record.id)
-            workScheduler.enqueue(record.id)
+            val staleSendingBeforeEpochMs =
+                System.currentTimeMillis() - ForwardWorkExecutor.STALE_SENDING_THRESHOLD_MS
+            if (!recordRepository.markPendingIfEligible(record.id, staleSendingBeforeEpochMs)) {
+                _feedbackMessage.value = "Already sending or sent"
+                return@launch
+            }
+            workScheduler.retryNow(record.id)
         }
     }
 

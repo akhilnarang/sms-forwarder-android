@@ -194,9 +194,7 @@ private class RecordingForwardRecordDao : ForwardRecordDao {
 
     override suspend fun getById(id: Long): ForwardRecordEntity? = records[id]
 
-    override suspend fun updateStatus(id: Long, status: DeliveryStatus) {
-        records[id] = records.getValue(id).copy(status = status, responseDetails = null)
-    }
+    override suspend fun markPendingIfEligible(id: Long, staleSendingBeforeEpochMs: Long): Int = 0
 
     override suspend fun markSendingIfEligible(
         id: Long,
@@ -207,6 +205,7 @@ private class RecordingForwardRecordDao : ForwardRecordDao {
 
     override suspend fun updateStatusWithError(
         id: Long,
+        attemptedAtEpochMs: Long,
         error: String,
         status: DeliveryStatus,
     ) {

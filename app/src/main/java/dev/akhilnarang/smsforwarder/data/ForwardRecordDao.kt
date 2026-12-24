@@ -19,12 +19,22 @@ interface ForwardRecordDao {
     @Query(
         """
         UPDATE forward_records
-        SET status = :status,
+        SET status = 'PENDING',
             lastError = NULL
         WHERE id = :id
+          AND (
+            status IN ('PENDING', 'RETRYING', 'FAILED')
+            OR (
+                status = 'SENDING'
+                AND (
+                    lastAttemptedAtEpochMs IS NULL
+                    OR lastAttemptedAtEpochMs < :staleSendingBeforeEpochMs
+                )
+            )
+          )
         """,
     )
-    suspend fun updateStatus(id: Long, status: DeliveryStatus)
+    suspend fun markPendingIfEligible(id: Long, staleSendingBeforeEpochMs: Long): Int
 
     @Query(
         """
@@ -53,16 +63,21 @@ interface ForwardRecordDao {
         attemptedAtEpochMs: Long,
     ): Int
 
+    // The attempt time shows which run owns the row. A late run must not change the
+    // result of the run that took the row over.
     @Query(
         """
         UPDATE forward_records
         SET status = :status,
             lastError = :error
         WHERE id = :id
+          AND status = 'SENDING'
+          AND lastAttemptedAtEpochMs = :attemptedAtEpochMs
         """,
     )
     suspend fun updateStatusWithError(
         id: Long,
+        attemptedAtEpochMs: Long,
         error: String,
         status: DeliveryStatus,
     )

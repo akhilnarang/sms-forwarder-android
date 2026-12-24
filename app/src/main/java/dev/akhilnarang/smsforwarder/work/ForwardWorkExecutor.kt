@@ -44,12 +44,12 @@ class ForwardWorkExecutor(
 
         return try {
             if (record.destinationId == null) {
-                recordGateway.markFailed(recordId, "No destination configured for this record")
+                recordGateway.markFailed(recordId, attemptedAtEpochMs, "No destination configured for this record")
                 return WorkResult.FAILURE
             }
             val destination = destinationRepository.getEnabledDestinationById(record.destinationId)
                 ?: run {
-                    recordGateway.markFailed(recordId, "Destination is missing or disabled")
+                    recordGateway.markFailed(recordId, attemptedAtEpochMs, "Destination is missing or disabled")
                     return WorkResult.FAILURE
                 }
 
@@ -73,41 +73,45 @@ class ForwardWorkExecutor(
             // Pass the updated payload inside the record
             val modifiedRecord = record.copy(payloadJson = payloadToSend)
 
-            val result = forwardClient.forward(modifiedRecord, url, headerName, headerValue)
+            // WorkManager stops the run when the network drops. Finish the call and record
+            // its result, so that a message the server accepted is not sent again.
+            withContext(NonCancellable) {
+                val result = forwardClient.forward(modifiedRecord, url, headerName, headerValue)
 
-            when (result) {
-                is dev.akhilnarang.smsforwarder.network.ForwardResult.Success -> {
-                    recordGateway.markSent(recordId, System.currentTimeMillis(), result.responseDetails)
-                    WorkResult.SUCCESS
-                }
-                is dev.akhilnarang.smsforwarder.network.ForwardResult.RetryableFailure -> {
-                    if (runAttemptCount < MAX_RETRIES) {
-                        recordGateway.markRetrying(recordId, result.message)
-                        WorkResult.RETRY
-                    } else {
-                        recordGateway.markFailed(recordId, result.message)
+                when (result) {
+                    is dev.akhilnarang.smsforwarder.network.ForwardResult.Success -> {
+                        recordGateway.markSent(recordId, System.currentTimeMillis(), result.responseDetails)
+                        WorkResult.SUCCESS
+                    }
+                    is dev.akhilnarang.smsforwarder.network.ForwardResult.RetryableFailure -> {
+                        if (runAttemptCount < MAX_RETRIES) {
+                            recordGateway.markRetrying(recordId, attemptedAtEpochMs, result.message)
+                            WorkResult.RETRY
+                        } else {
+                            recordGateway.markFailed(recordId, attemptedAtEpochMs, result.message)
+                            notifyFailure()
+                            WorkResult.FAILURE
+                        }
+                    }
+                    is dev.akhilnarang.smsforwarder.network.ForwardResult.PermanentFailure -> {
+                        recordGateway.markFailed(recordId, attemptedAtEpochMs, result.message)
                         notifyFailure()
                         WorkResult.FAILURE
                     }
                 }
-                is dev.akhilnarang.smsforwarder.network.ForwardResult.PermanentFailure -> {
-                    recordGateway.markFailed(recordId, result.message)
-                    notifyFailure()
-                    WorkResult.FAILURE
-                }
             }
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
-                recordGateway.markRetrying(recordId, "Work cancelled; retrying")
+                recordGateway.markRetrying(recordId, attemptedAtEpochMs, "Work cancelled; retrying")
             }
             throw e
         } catch (e: Exception) {
             val errorMessage = e.message ?: "Unexpected error"
             if (runAttemptCount < MAX_RETRIES) {
-                recordGateway.markRetrying(recordId, errorMessage)
+                recordGateway.markRetrying(recordId, attemptedAtEpochMs, errorMessage)
                 WorkResult.RETRY
             } else {
-                recordGateway.markFailed(recordId, errorMessage)
+                recordGateway.markFailed(recordId, attemptedAtEpochMs, errorMessage)
                 notifyFailure()
                 WorkResult.FAILURE
             }
